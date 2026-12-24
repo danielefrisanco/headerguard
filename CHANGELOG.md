@@ -7,17 +7,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-No gem release planned for these; nothing below ships in the package except the
-gemspec author fix.
+## [0.4.0] - 2026-12-24
+
+The Content Security Policy can now depend on the request, so applications that need
+nonces or per-page values no longer have to build their CSP outside HeaderGuard.
+Existing configurations keep working, including `content_security_policy: false`.
 
 ### Added
 
-- CI on GitHub Actions: the suite runs on Ruby 3.1–3.4 against both Rack 2 and Rack 3,
+- **Per-request policies.** `content_security_policy:` accepts anything that responds to
+  `#call`, at the top level and inside `path_overrides`. It is called with the Rack env
+  after the application has responded, and returns the policy, or `nil`/`false` to send
+  none for that response.
+
+- **Override from the application.** Setting `env["header_guard.content_security_policy"]`
+  to a String (or `false`) replaces the policy for that response, ahead of both the path
+  and the global one. A value that is not a valid policy is logged and ignored, and the
+  configured policy is sent.
+
+- **Nonces.** With `csp_nonce: true`, HeaderGuard generates a 128-bit nonce per request,
+  exposes it as `HeaderGuard.csp_nonce(env)`, and replaces `{nonce}` in the policy with
+  `'nonce-<value>'`. With a callable, the application's own nonce is used instead, which
+  is how it works together with the one Rails generates. The README documents the Rails
+  setup, tested in CI against Rails 8 and importmap-rails. A policy with a nonce is not sent
+  on a `304`, where it would block the scripts in the page the browser has cached.
+
+- **Errors at request time are logged, never raised.** If a policy or nonce callable
+  raises or returns something unusable, the response is sent **without a CSP** and the
+  error goes to `rack.logger`, the Rails logger or `rack.errors`, in that order.
+
+- New boot-time checks: `csp_nonce:` must be `true`, `false` or callable, and cannot be
+  set per path; a policy that uses `{nonce}` needs `csp_nonce:` and must not quote or
+  prefix the placeholder.
+
+- CI on GitHub Actions: the suite runs on Ruby 3.1–4.0 against both Rack 2 and Rack 3,
   using `gemfiles/rack_2.gemfile` and `gemfiles/rack_3.gemfile`, which can also be used
   locally with `BUNDLE_GEMFILE`. Rack 2 support, added in 0.3.1, is now tested on every
   push rather than by hand.
 - `Rakefile` with `spec` as the default task; `spec/spec_helper.rb` and `.rspec`
   (random order, no monkey-patched `describe`).
+- `.rubocop.yml`, matching the style the code already used.
 
 ### Changed
 
@@ -239,7 +268,8 @@ applications will need to opt back into behaviour they relied on.
   `X-Frame-Options`, `Referrer-Policy` and a configurable Content Security Policy,
   with `report_only` support.
 
-[Unreleased]: https://github.com/danielefrisanco/headerguard/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/danielefrisanco/headerguard/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/danielefrisanco/headerguard/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/danielefrisanco/headerguard/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/danielefrisanco/headerguard/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/danielefrisanco/headerguard/compare/v0.1.2...v0.2.0

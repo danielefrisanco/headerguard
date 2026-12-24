@@ -178,41 +178,41 @@ RSpec.describe HeaderGuard::Middleware do
       get "/", {}, "rack.run_once" => true, "rack.input" => ""
       # The app is initialized with options here
       get "/", {}, "rack.run_once" => true, "rack.input" => ""
-      
+
       custom_app = app(content_security_policy: custom_csp)
       custom_app.call({ "PATH_INFO" => "/", "REQUEST_METHOD" => "GET", "rack.input" => StringIO.new, "rack.errors" => StringIO.new })
-      
+
       # We need to re-initialize Rack::Test's `app` method with options for a clean test state
       # The previous `get` call may interfere with the next, so we use a fresh instance.
       response = custom_app.call({ "PATH_INFO" => "/", "REQUEST_METHOD" => "GET", "Content-Type" => "text/html" })
-      
+
       # [status, headers, body]
       headers = response[1]
       expect(headers["content-security-policy"]).to eq(custom_csp)
     end
-    
+
     it "allows overriding a standard default header" do
       # Customize X-Frame-Options
       custom_headers = { "X-Frame-Options" => "SAMEORIGIN" }
       get "/", {}, "rack.run_once" => true, "rack.input" => ""
-      
+
       custom_app = app(custom_headers)
       response = custom_app.call({ "PATH_INFO" => "/", "REQUEST_METHOD" => "GET", "Content-Type" => "text/html" })
-      
+
       headers = response[1]
       expect(headers["x-frame-options"]).to eq("SAMEORIGIN")
       # Ensure other headers are still the default
       expect(headers["x-content-type-options"]).to eq(default_headers["X-Content-Type-Options"])
     end
-    
+
     it "uses the Content-Security-Policy-Report-Only header when configured" do
       get "/", {}, "rack.run_once" => true, "rack.input" => ""
-      
+
       report_only_app = app(report_only: true)
       response = report_only_app.call({ "PATH_INFO" => "/", "REQUEST_METHOD" => "GET", "Content-Type" => "text/html" })
-      
+
       headers = response[1]
-      
+
       # Check for the correct header
       expect(headers["content-security-policy-report-only"]).to eq(default_csp)
       # Ensure the enforcement header is NOT present
@@ -627,7 +627,7 @@ RSpec.describe HeaderGuard::Middleware do
 
       it "rejects Strict-Transport-Security inside an override, explaining why" do
         expect { described_class.new(inner, path_overrides: { "/x" => { "Strict-Transport-Security" => "max-age=0" } }) }
-          .to raise_error(ArgumentError, /Strict-Transport-Security cannot be overridden for "\/x": it is host-scoped/)
+          .to raise_error(ArgumentError, %r{Strict-Transport-Security cannot be overridden for "/x": it is host-scoped})
       end
 
       it "rejects removing Strict-Transport-Security inside an override too" do
@@ -646,7 +646,7 @@ RSpec.describe HeaderGuard::Middleware do
       end
 
       it "rejects a matcher that is neither String nor Regexp" do
-        expect { described_class.new(inner, path_overrides: { :auth => {} }) }
+        expect { described_class.new(inner, path_overrides: { auth: {} }) }
           .to raise_error(ArgumentError, /must be a String \(exact path\) or a Regexp, got :auth/)
       end
 
@@ -664,6 +664,366 @@ RSpec.describe HeaderGuard::Middleware do
         expect { described_class.new(inner, path_overrides: { "/x" => { reprot_only: true } }) }
           .to raise_error(ArgumentError, /unknown HeaderGuard option :reprot_only/)
       end
+    end
+  end
+
+  # ====================================================================
+  # PER-REQUEST POLICY TESTS
+  #
+  # The policy can come from a callable or from the application itself through
+  # the env. Neither can be checked at boot, and a bad one must be logged, not
+  # raised: a mistake in a header must not turn the page into a 500.
+  # ====================================================================
+
+  describe "Per-Request Policies" do
+    let(:errors) { StringIO.new }
+    let(:html_app) { ->(_env) { [200, { "content-type" => "text/html" }, ["ok"]] } }
+
+    # An application that sets the env override while handling the request.
+    def app_overriding(value, content_type = "text/html")
+      lambda do |env|
+        env["header_guard.content_security_policy"] = value
+        [200, { "content-type" => content_type }, ["ok"]]
+      end
+    end
+
+    def headers_from(inner, options, path = "/", env = {})
+      request = Rack::MockRequest.env_for("http://example.com#{path}").merge("rack.errors" => errors).merge(env)
+      described_class.new(inner, options).call(request)[1]
+    end
+
+    describe "content_security_policy as a callable" do
+      it "sends the String it returns" do
+        headers = headers_from(html_app, content_security_policy: ->(_env) { "default-src 'none'" })
+
+        expect(headers["content-security-policy"]).to eq("default-src 'none'")
+      end
+
+      it "calls it with the env, after the application has run" do
+        inner = lambda do |env|
+          env["myapp.csp_form_action"] = "https://client.example"
+          html_app.call(env)
+        end
+        policy = ->(env) { "form-action 'self' #{env["myapp.csp_form_action"]}" }
+
+        headers = headers_from(inner, content_security_policy: policy)
+
+        expect(headers["content-security-policy"]).to eq("form-action 'self' https://client.example")
+      end
+
+      it "accepts any object that responds to #call" do
+        policy = Struct.new(:policy) do
+          def call(_env)
+            policy
+          end
+        end.new("default-src 'none'")
+
+        expect(headers_from(html_app, content_security_policy: policy)["content-security-policy"])
+          .to eq("default-src 'none'")
+      end
+
+      [nil, false].each do |value|
+        it "sends no CSP when it returns #{value.inspect}, without logging" do
+          headers = headers_from(html_app, content_security_policy: ->(_env) { value })
+
+          expect(headers).not_to have_key("content-security-policy")
+          expect(errors.string).to be_empty
+        end
+      end
+
+      it "is not called for a response that gets no CSP" do
+        json_app = ->(_env) { [200, { "content-type" => "application/json" }, ["{}"]] }
+
+        expect { |probe| headers_from(json_app, content_security_policy: probe.to_proc) }.not_to yield_control
+      end
+
+      it "sends its value as report-only when configured" do
+        headers = headers_from(html_app, content_security_policy: ->(_env) { "default-src 'none'" }, report_only: true)
+
+        expect(headers["content-security-policy-report-only"]).to eq("default-src 'none'")
+        expect(headers).not_to have_key("content-security-policy")
+      end
+
+      it "can be set for one path only" do
+        options = { path_overrides: { "/consent" => { content_security_policy: ->(_env) { "default-src 'none'" } } } }
+
+        expect(headers_from(html_app, options, "/consent")["content-security-policy"]).to eq("default-src 'none'")
+        expect(headers_from(html_app, options)["content-security-policy"]).to eq(default_csp)
+      end
+    end
+
+    describe "a callable that fails" do
+      let(:raising) { { content_security_policy: ->(_env) { raise "boom\nforged log line" } } }
+
+      it "sends the response without a CSP but with every other header" do
+        headers = headers_from(html_app, raising)
+
+        expect(headers).not_to have_key("content-security-policy")
+        expect(headers["x-frame-options"]).to eq("DENY")
+      end
+
+      it "logs the error on a single line" do
+        headers_from(html_app, raising)
+
+        expect(errors.string.lines.size).to eq(1)
+        expect(errors.string).to include("HeaderGuard: no Content-Security-Policy sent, RuntimeError", "boom")
+      end
+
+      it "prefers rack.logger, then the Rails logger, over rack.errors" do
+        rack_logger = instance_double("Logger", error: nil)
+        rails_logger = instance_double("Logger", error: nil)
+
+        headers_from(html_app, raising, "/", { "rack.logger" => rack_logger, "action_dispatch.logger" => rails_logger })
+        expect(rack_logger).to have_received(:error).with(/RuntimeError/).once
+        expect(rails_logger).not_to have_received(:error)
+
+        headers_from(html_app, raising, "/", { "action_dispatch.logger" => rails_logger })
+        expect(rails_logger).to have_received(:error).with(/RuntimeError/).once
+        expect(errors.string).to be_empty
+      end
+
+      it "survives an env without any log destination" do
+        middleware = described_class.new(html_app, raising)
+
+        expect { middleware.call({}) }.not_to raise_error
+      end
+
+      {
+        "a CRLF" => "default-src 'self'\r\nX: y",
+        "an empty String" => "",
+        "a non-String" => :strict
+      }.each do |description, value|
+        it "treats #{description} as a failure" do
+          headers = headers_from(html_app, content_security_policy: ->(_env) { value })
+
+          expect(headers).not_to have_key("content-security-policy")
+          expect(headers).not_to have_key("x")
+          expect(errors.string).to include("no Content-Security-Policy sent")
+        end
+      end
+    end
+
+    describe "the env override" do
+      let(:options) do
+        {
+          content_security_policy: "default-src 'self'",
+          path_overrides: { "/consent" => { content_security_policy: "default-src 'none'" } }
+        }
+      end
+
+      it "wins over the global policy and over a path policy" do
+        inner = app_overriding("img-src https:")
+
+        expect(headers_from(inner, options)["content-security-policy"]).to eq("img-src https:")
+        expect(headers_from(inner, options, "/consent")["content-security-policy"]).to eq("img-src https:")
+      end
+
+      it "wins over a callable, which is then not called" do
+        expect do |probe|
+          headers = headers_from(app_overriding("img-src https:"), content_security_policy: probe.to_proc)
+          expect(headers["content-security-policy"]).to eq("img-src https:")
+        end.not_to yield_control
+      end
+
+      it "sends a policy even where the configured one is disabled" do
+        headers = headers_from(app_overriding("img-src https:"), content_security_policy: false)
+
+        expect(headers["content-security-policy"]).to eq("img-src https:")
+      end
+
+      it "suppresses the header with false" do
+        expect(headers_from(app_overriding(false), options)).not_to have_key("content-security-policy")
+      end
+
+      it "keeps the configured policy for nil" do
+        expect(headers_from(app_overriding(nil), options)["content-security-policy"]).to eq("default-src 'self'")
+      end
+
+      it "follows report_only" do
+        headers = headers_from(app_overriding("img-src https:"), report_only: true)
+
+        expect(headers["content-security-policy-report-only"]).to eq("img-src https:")
+        expect(headers).not_to have_key("content-security-policy")
+      end
+
+      it "applies to HTML responses only, like every other policy" do
+        headers = headers_from(app_overriding("img-src https:", "application/json"), options)
+
+        expect(headers).not_to have_key("content-security-policy")
+      end
+
+      ["default-src 'self'\r\nX: y", "", :strict, true].each do |value|
+        it "ignores and logs the unusable value #{value.inspect}, keeping the configured policy" do
+          headers = headers_from(app_overriding(value), options)
+
+          expect(headers["content-security-policy"]).to eq("default-src 'self'")
+          expect(errors.string).to include("HeaderGuard: override ignored")
+        end
+      end
+    end
+  end
+
+  # ====================================================================
+  # NONCE TESTS
+  # ====================================================================
+
+  describe "Nonces" do
+    let(:policy) { "script-src 'self' {nonce}; style-src {nonce}" }
+    let(:errors) { StringIO.new }
+    let(:html_app) { ->(_env) { [200, { "content-type" => "text/html" }, ["ok"]] } }
+
+    # The body is the nonce the application saw while it was running.
+    let(:nonce_app) { ->(env) { [200, { "content-type" => "text/html" }, [HeaderGuard.csp_nonce(env)]] } }
+
+    def respond(inner, options)
+      env = Rack::MockRequest.env_for("http://example.com/").merge("rack.errors" => errors)
+      described_class.new(inner, options).call(env)
+    end
+
+    def csp_from(inner, options)
+      respond(inner, options)[1]["content-security-policy"]
+    end
+
+    describe "csp_nonce: true" do
+      it "gives the application a 128-bit nonce and sends the same one in the header" do
+        _, headers, body = respond(nonce_app, csp_nonce: true, content_security_policy: policy)
+        nonce = body.first
+
+        expect(nonce.unpack1("m0").bytesize).to eq(16)
+        expect(headers["content-security-policy"])
+          .to eq("script-src 'self' 'nonce-#{nonce}'; style-src 'nonce-#{nonce}'")
+      end
+
+      it "uses a different nonce for each request" do
+        nonces = Array.new(3) { respond(nonce_app, csp_nonce: true, content_security_policy: policy)[2].first }
+
+        expect(nonces.uniq.size).to eq(3)
+      end
+
+      it "leaves a policy without the placeholder untouched" do
+        expect(csp_from(nonce_app, csp_nonce: true)).to eq(default_csp)
+      end
+
+      it "replaces the placeholder in a callable's policy and in an env override" do
+        from_callable = csp_from(html_app, csp_nonce: true, content_security_policy: ->(_env) { "script-src {nonce}" })
+        overriding = lambda do |env|
+          env["header_guard.content_security_policy"] = "style-src {nonce}"
+          html_app.call(env)
+        end
+
+        expect(from_callable).to match(%r{\Ascript-src 'nonce-[A-Za-z0-9+/]{22}=='\z})
+        expect(csp_from(overriding, csp_nonce: true)).to match(%r{\Astyle-src 'nonce-[A-Za-z0-9+/]{22}=='\z})
+      end
+
+      it "agrees on one nonce when two instances are nested" do
+        options = { csp_nonce: true, content_security_policy: policy }
+        _, headers, body = respond(described_class.new(nonce_app, options), options)
+
+        expect(headers["content-security-policy"]).to include("'nonce-#{body.first}'")
+      end
+    end
+
+    describe "csp_nonce as a callable" do
+      # Rails generates its nonce lazily, so it exists only once the app has run.
+      let(:own_nonce_app) do
+        lambda do |env|
+          env["myapp.nonce"] = "YXBwLW5vbmNl"
+          html_app.call(env)
+        end
+      end
+
+      def with_nonce(&block)
+        { csp_nonce: block, content_security_policy: policy }
+      end
+
+      it "sends the application's nonce, read after the application has run" do
+        csp = csp_from(own_nonce_app, with_nonce { |env| env["myapp.nonce"] })
+
+        expect(csp).to eq("script-src 'self' 'nonce-YXBwLW5vbmNl'; style-src 'nonce-YXBwLW5vbmNl'")
+      end
+
+      it "is not called when the policy does not use the placeholder" do
+        expect { |probe| respond(html_app, csp_nonce: probe.to_proc) }.not_to yield_control
+      end
+
+      [nil, ""].each do |value|
+        it "sends a random nonce for #{value.inspect}, so 'unsafe-inline' cannot come back to life" do
+          # Browsers ignore 'unsafe-inline' only while the directive has a nonce.
+          csp = csp_from(html_app, csp_nonce: ->(_env) { value },
+                                   content_security_policy: "script-src 'unsafe-inline' {nonce}")
+
+          expect(csp).to match(%r{\Ascript-src 'unsafe-inline' 'nonce-[A-Za-z0-9+/]{22}=='\z})
+          expect(errors.string).to be_empty
+        end
+      end
+
+      it "refuses a nonce that could add sources to the policy" do
+        csp = csp_from(html_app, with_nonce { "x'; script-src *; img-src 'y" })
+
+        expect(csp).to be_nil
+        expect(errors.string).to include("no Content-Security-Policy sent", "must be a base64 String")
+      end
+
+      it "logs and sends no CSP when it raises" do
+        status, headers, = respond(html_app, with_nonce { raise KeyError, "no nonce" })
+
+        expect(status).to eq(200)
+        expect(headers).not_to have_key("content-security-policy")
+        expect(errors.string).to include("KeyError")
+      end
+    end
+
+    describe "a 304 response" do
+      let(:not_modified) { ->(_env) { [304, { "content-type" => "text/html" }, []] } }
+
+      it "gets no nonced policy, which would block the scripts in the cached body" do
+        expect(csp_from(not_modified, csp_nonce: true, content_security_policy: policy)).to be_nil
+      end
+
+      it "still gets a policy without a nonce" do
+        expect(csp_from(not_modified, csp_nonce: true)).to eq(default_csp)
+      end
+    end
+
+    describe "validation" do
+      def build(options)
+        described_class.new(html_app, options)
+      end
+
+      it "accepts true, false, nil and a callable" do
+        [true, false, nil, ->(_env) {}].each do |value|
+          expect { build(csp_nonce: value) }.not_to raise_error
+        end
+      end
+
+      it "rejects any other value" do
+        expect { build(csp_nonce: "yes") }
+          .to raise_error(ArgumentError, /csp_nonce must be true or false, or respond to #call, got "yes"/)
+      end
+
+      it "rejects csp_nonce inside a path override" do
+        expect { build(path_overrides: { "/x" => { csp_nonce: true } }) }
+          .to raise_error(ArgumentError, %r{csp_nonce cannot be set in the override for "/x"})
+      end
+
+      it "rejects the placeholder when nonces are off, in overrides too" do
+        expect { build(content_security_policy: policy) }.to raise_error(ArgumentError, /csp_nonce is not enabled/)
+        expect { build(path_overrides: { "/x" => { content_security_policy: policy } }) }
+          .to raise_error(ArgumentError, /csp_nonce is not enabled/)
+      end
+
+      it "rejects a placeholder that is quoted or prefixed by hand" do
+        expect { build(csp_nonce: true, content_security_policy: "script-src 'nonce-{nonce}'") }
+          .to raise_error(ArgumentError, /\{nonce\} must stand alone/)
+      end
+
+      it "accepts the options in any order" do
+        expect { build(content_security_policy: policy, csp_nonce: true) }.not_to raise_error
+      end
+    end
+
+    it "HeaderGuard.csp_nonce returns nil when nonces are off" do
+      expect(respond(nonce_app, {})[2]).to eq([nil])
     end
   end
 

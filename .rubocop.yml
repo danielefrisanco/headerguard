@@ -1,0 +1,27 @@
+AllCops:
+  TargetRubyVersion: 2.6
+  NewCops: enable
+  SuggestExtensions: false
+
+Style/StringLiterals:
+  EnforcedStyle: double_quotes
+
+Style/StringLiteralsInInterpolation:
+  EnforcedStyle: double_quotes
+
+# DEFAULT_HEADERS and the specs read as tables.
+Layout/HashAlignment:
+  EnforcedHashRocketStyle: [key, table]
+
+Layout/LineLength:
+  Max: 140
+  Exclude:
+    - "*.gemspec"
+
+# Development dependencies are declared once, in the gemspec.
+Gemspec/DevelopmentDependencies:
+  EnforcedStyle: gemspec
+
+# The option handling is one long, flat method and class by design.
+Metrics:
+  Enabled: false

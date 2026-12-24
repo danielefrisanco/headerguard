@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require "securerandom"
+
 module HeaderGuard
   # The Rack middleware class responsible for injecting security headers.
   #
@@ -21,17 +23,22 @@ module HeaderGuard
   #
   # Options are validated at construction and raise ArgumentError on anything
   # unrecognised or malformed, so a typo cannot silently weaken the policy.
+  #
+  # Values that only exist per request (a callable policy, an override the
+  # application leaves in the env, a nonce it supplies) cannot be checked at
+  # construction. They are checked when used, and a bad one is logged rather
+  # than raised: a mistake in a header must not turn the page into a 500.
   class Middleware
     # Content types treated as HTML documents for the purpose of applying CSP.
     HTML_CONTENT_TYPES = ["text/html", "application/xhtml+xml"].freeze
 
     # Symbol keys with special meaning. Every other key must be a String naming
     # a header; any other Symbol is a typo and is rejected.
-    OPTION_KEYS = %i[content_security_policy report_only html_only path_overrides].freeze
+    OPTION_KEYS = %i[content_security_policy report_only html_only path_overrides csp_nonce].freeze
 
     # Headers set through their own option rather than as a raw header, so the
     # two mechanisms cannot silently fight over the same response header.
-    RESERVED_HEADERS = ["content-security-policy", "content-security-policy-report-only"].freeze
+    RESERVED_HEADERS = %w[content-security-policy content-security-policy-report-only].freeze
 
     # Headers whose effect is host-wide rather than per-document. Sending a
     # weaker value on one path would weaken it for the whole site, so they may
@@ -49,8 +56,28 @@ module HeaderGuard
     CSP_HEADER = "content-security-policy"
     CSP_REPORT_ONLY_HEADER = "content-security-policy-report-only"
 
+    # Set by the application to replace the policy of the current response: a
+    # String, or false to send none.
+    CSP_OVERRIDE_KEY = "header_guard.content_security_policy"
+
+    # Where `csp_nonce: true` leaves the nonce for the application to read.
+    CSP_NONCE_KEY = "header_guard.csp_nonce"
+
+    # Replaced in a policy by the whole source expression, quotes included:
+    # `script-src 'self' {nonce}` becomes `script-src 'self' 'nonce-R4nd0m=='`.
+    NONCE_PLACEHOLDER = "{nonce}"
+
+    # A placeholder glued to other text, such as `'nonce-{nonce}'`, which would
+    # expand to a source browsers ignore.
+    MISPLACED_PLACEHOLDER = /[^\s;,]\{nonce\}|\{nonce\}[^\s;,]/.freeze
+
+    # The CSP grammar for a nonce. Enforced on nonces the application supplies,
+    # since a quote or semicolon in one could add sources or directives.
+    NONCE_FORMAT = %r{\A[A-Za-z0-9+/_-]+={0,2}\z}.freeze
+
     # Fully resolved configuration for one scope: the whole site, or one path.
-    # `csp_value` is nil when CSP is disabled for the scope.
+    # `csp_value` is a String, a callable, or nil when CSP is disabled for the
+    # scope.
     Policy = Struct.new(:headers, :csp_key, :csp_value, :html_only, keyword_init: true)
 
     # Initializes the middleware. It merges user-defined options over defaults.
@@ -63,6 +90,9 @@ module HeaderGuard
       @app = app
 
       raise ArgumentError, "HeaderGuard options must be a Hash, got #{options.class}" unless options.is_a?(Hash)
+
+      # Resolved first: validating a policy depends on whether nonces are on.
+      @csp_nonce = resolve_csp_nonce(options[:csp_nonce])
 
       defaults = Policy.new(
         headers: normalize_keys(DEFAULT_HEADERS),
@@ -77,6 +107,11 @@ module HeaderGuard
 
     # The Rack application call method.
     def call(env)
+      # Before the application runs, because its views stamp the nonce on their
+      # tags. An existing nonce is kept so that nested HeaderGuard instances
+      # agree on one value per request.
+      env[CSP_NONCE_KEY] ||= generate_nonce if @csp_nonce == true
+
       status, headers, body = @app.call(env)
 
       policy = policy_for(env["PATH_INFO"])
@@ -91,7 +126,10 @@ module HeaderGuard
         end
       end
 
-      assign(headers, policy.csp_key, policy.csp_value) if policy.csp_value && apply_csp?(policy, status, html)
+      if apply_csp?(policy, status, html)
+        csp = csp_for(policy, status, env)
+        assign(headers, policy.csp_key, csp) if csp
+      end
 
       [status, headers, body]
     end
@@ -121,6 +159,11 @@ module HeaderGuard
           html_only = resolve_flag(key, value, html_only)
         when :path_overrides
           raise ArgumentError, "path_overrides cannot be nested inside the override for #{path.inspect}" if path
+        when :csp_nonce
+          if path
+            raise ArgumentError,
+                  "csp_nonce cannot be set in the override for #{path.inspect}: it applies to the whole application"
+          end
         when String
           name = validate_header_name(key, path)
           if value.nil? || value == false
@@ -131,7 +174,7 @@ module HeaderGuard
         else
           raise ArgumentError,
                 "unknown HeaderGuard option #{key.inspect}. Recognised options are " \
-                "#{OPTION_KEYS.map(&:inspect).join(', ')}; custom headers must be given as String keys."
+                "#{OPTION_KEYS.map(&:inspect).join(", ")}; custom headers must be given as String keys."
         end
       end
 
@@ -146,37 +189,59 @@ module HeaderGuard
     def build_path_policies(overrides)
       return [].freeze if overrides.nil?
 
-      unless overrides.is_a?(Hash)
-        raise ArgumentError, "path_overrides must be a Hash of path matcher => options, got #{overrides.class}"
-      end
+      raise ArgumentError, "path_overrides must be a Hash of path matcher => options, got #{overrides.class}" unless overrides.is_a?(Hash)
 
       overrides.map do |matcher, options|
         unless matcher.is_a?(String) || matcher.is_a?(Regexp)
           raise ArgumentError, "path_overrides keys must be a String (exact path) or a Regexp, got #{matcher.inspect}"
         end
-        unless options.is_a?(Hash)
-          raise ArgumentError, "path_overrides[#{matcher.inspect}] must be an options Hash, got #{options.class}"
-        end
+        raise ArgumentError, "path_overrides[#{matcher.inspect}] must be an options Hash, got #{options.class}" unless options.is_a?(Hash)
 
         [matcher, build_policy(options, @policy, path: matcher)]
       end.freeze
     end
 
     # nil keeps the inherited value (so an unset ENV var cannot silently
-    # disable CSP); false disables CSP for the scope; a String replaces it.
+    # disable CSP); false disables CSP for the scope; a String or a callable
+    # replaces it.
     def resolve_csp(value, current)
       case value
       when nil then current
       when false then nil
-      when String then validate_header_value(:content_security_policy, value)
+      when String then validate_placeholder(validate_header_value(:content_security_policy, value))
       else
-        raise ArgumentError, "content_security_policy must be a String, false, or nil, got #{value.inspect}"
+        return value if value.respond_to?(:call)
+
+        raise ArgumentError,
+              "content_security_policy must be a String, false, or nil, or respond to #call, got #{value.inspect}"
       end
+    end
+
+    def resolve_csp_nonce(value)
+      return false if value.nil?
+      return value if value == true || value == false || value.respond_to?(:call)
+
+      raise ArgumentError, "csp_nonce must be true or false, or respond to #call, got #{value.inspect}"
+    end
+
+    # Both mistakes caught here would produce a policy that browsers accept but
+    # that blocks every script the nonce was meant to allow.
+    def validate_placeholder(csp)
+      return csp unless csp.include?(NONCE_PLACEHOLDER)
+
+      raise ArgumentError, "content_security_policy uses #{NONCE_PLACEHOLDER} but csp_nonce is not enabled" unless @csp_nonce
+      if csp.match?(MISPLACED_PLACEHOLDER)
+        raise ArgumentError,
+              "#{NONCE_PLACEHOLDER} must stand alone in content_security_policy; " \
+              "it is replaced by the whole 'nonce-...' source, quotes included"
+      end
+
+      csp
     end
 
     def resolve_flag(key, value, current)
       return current if value.nil?
-      return value if value == true || value == false
+      return value if [true, false].include?(value)
 
       raise ArgumentError, "#{key} must be true or false, got #{value.inspect}"
     end
@@ -201,12 +266,8 @@ module HeaderGuard
     end
 
     def validate_header_value(key, value)
-      unless value.is_a?(String)
-        raise ArgumentError, "value for #{key.inspect} must be a String, got #{value.inspect}"
-      end
-      if value.empty?
-        raise ArgumentError, "value for #{key.inspect} is empty; pass nil to remove the header instead"
-      end
+      raise ArgumentError, "value for #{key.inspect} must be a String, got #{value.inspect}" unless value.is_a?(String)
+      raise ArgumentError, "value for #{key.inspect} is empty; pass nil to remove the header instead" if value.empty?
       if value.match?(CONTROL_CHARS)
         raise ArgumentError,
               "value for #{key.inspect} contains a control character (CR, LF, ...), which would allow " \
@@ -259,6 +320,79 @@ module HeaderGuard
       success?(status)
     end
 
+    # The policy to send with this response, or nil for none. Precedence: the
+    # application's env override, then the path's policy, then the global one.
+    #
+    # Fails open: if the policy or nonce callable raises or returns something
+    # unusable, the error is logged and the response goes out without a CSP.
+    def csp_for(policy, status, env)
+      override = csp_override(env)
+      return if override == false
+
+      csp = override || configured_csp(policy, env)
+      return csp unless csp && @csp_nonce && csp.include?(NONCE_PLACEHOLDER)
+
+      # On a 304 the browser reuses its cached body but adopts the new headers,
+      # so a new nonce would block the scripts in that body.
+      return if status == 304
+
+      source = "'nonce-#{nonce_for(env)}'"
+      csp.gsub(NONCE_PLACEHOLDER) { source }
+    rescue StandardError => e
+      log_error(env, "no Content-Security-Policy sent, #{e.class}: #{e.message.inspect}")
+      nil
+    end
+
+    # nil when the application set no override. An unusable one is ignored, not
+    # treated as "no policy": the configured policy is still there to fall back
+    # on, and is safer than none.
+    def csp_override(env)
+      value = env[CSP_OVERRIDE_KEY]
+      return value if value.nil? || value == false
+
+      validate_header_value(CSP_OVERRIDE_KEY, value)
+    rescue ArgumentError => e
+      log_error(env, "override ignored, #{e.message}")
+      nil
+    end
+
+    def configured_csp(policy, env)
+      return policy.csp_value unless policy.csp_value.respond_to?(:call)
+
+      value = policy.csp_value.call(env)
+      validate_header_value(:content_security_policy, value) if value
+    end
+
+    # An application that supplies its own nonce may have none for a response
+    # that did not use it. A random one is sent then, rather than dropping the
+    # source: a nonce also makes browsers ignore 'unsafe-inline', so removing it
+    # could loosen the policy.
+    def nonce_for(env)
+      nonce = @csp_nonce == true ? env[CSP_NONCE_KEY] : @csp_nonce.call(env)
+      return generate_nonce if nonce.nil? || nonce == ""
+      return nonce if nonce.is_a?(String) && nonce.match?(NONCE_FORMAT)
+
+      raise ArgumentError, "the CSP nonce must be a base64 String"
+    end
+
+    # 128 bits, the minimum the CSP specification recommends.
+    def generate_nonce
+      SecureRandom.base64(16)
+    end
+
+    # Rails sets no rack.logger, only its own key. rack.errors is the one stream
+    # every Rack server provides, so a failure is never silent.
+    def log_error(env, message)
+      message = "HeaderGuard: #{message}"
+      logger = env["rack.logger"] || env["action_dispatch.logger"]
+
+      if logger
+        logger.error(message)
+      else
+        env["rack.errors"]&.puts(message)
+      end
+    end
+
     def success?(status)
       (200..299).cover?(status)
     end
@@ -284,7 +418,8 @@ module HeaderGuard
     # the application may have set, so the response never carries the same
     # header twice under two spellings.
     def assign(headers, key, value)
-      headers.keys.each do |existing|
+      # A copy of the keys, because the loop deletes from the Hash.
+      headers.keys.each do |existing| # rubocop:disable Style/HashEachMethods
         next if existing == key
 
         headers.delete(existing) if normalize_key(existing) == key

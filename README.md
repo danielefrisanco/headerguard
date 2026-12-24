@@ -190,7 +190,7 @@ config.middleware.use HeaderGuard::Middleware, "X-Frame-Options" => nil
 
 ```
 
-To stop HeaderGuard sending a CSP at all — for example because your application builds one elsewhere, such as with the Rails `content_security_policy` DSL — pass `false`:
+To stop HeaderGuard sending a CSP at all, for example because your application already builds one elsewhere, pass `false`:
 
 ```ruby
 # HeaderGuard manages every header except the CSP.
@@ -199,6 +199,8 @@ config.middleware.use HeaderGuard::Middleware, content_security_policy: false
 ```
 
 Note that `content_security_policy: nil` keeps the **default** policy rather than disabling it, so an unset environment variable (`content_security_policy: ENV["CSP"]`) cannot silently drop your CSP. Only an explicit `false` turns it off.
+
+If you use the Rails `content_security_policy` DSL because you need nonces or per-page values, HeaderGuard can now do both: see *Per-Request Policies* and *Nonces* below. Passing `false` and keeping the DSL still works.
 
 #### 6\. Per-Path Overrides
 
@@ -229,7 +231,102 @@ config.middleware.use HeaderGuard::Middleware,
 
 Anchor your patterns (`\A`, `\z`). `%r{/auth}` also matches `/authors`.
 
-#### 7\. Validation
+#### 7\. Per-Request Policies
+
+When the policy depends on the request, pass anything that responds to `#call`. It receives the Rack env **after** your application has responded, so the application can leave hints for it:
+
+```ruby
+use HeaderGuard::Middleware,
+  content_security_policy: ->(env) { "default-src 'self'; img-src 'self' #{env["myapp.image_host"]}" }
+
+```
+
+It returns the policy as a String, or `nil`/`false` to send no CSP with that response. (As an *option*, `nil` keeps the default policy; as a *return value*, it means none.) It also works inside `path_overrides`, and is only called for responses that get a CSP.
+
+When a single page needs something different, the application can set the policy itself. In a Rails controller:
+
+```ruby
+request.env["header_guard.content_security_policy"] =
+  "default-src 'self'; img-src 'self' https:; form-action 'self' #{redirect_origin}"
+
+```
+
+This replaces the **whole** policy for that response, so repeat every directive you still need. `false` sends no CSP. It takes precedence over the path's policy, which takes precedence over the global one; `report_only` and `html_only` still apply.
+
+**Only put validated values in a policy.** A `;` or a space in a value taken from the request adds directives or sources of the sender's choosing, and HeaderGuard cannot tell those from yours.
+
+**When something goes wrong**, HeaderGuard logs it and still serves the page. The log is `env["rack.logger"]`, the Rails logger or `env["rack.errors"]`, whichever is found first.
+
+| Problem | What is sent |
+| ----- | ----- |
+| The callable raises, or returns an empty, non-String or control-character value | **No CSP** |
+| The env value is empty, not a String, or contains a control character | The configured policy |
+
+If a page must never go out without a policy, rescue inside your callable and return a fallback.
+
+#### 8\. Nonces
+
+A nonce allows one specific inline `<script>` or `<style>` without opening the door to all of them with `'unsafe-inline'`. Turn it on and write `{nonce}` where the policy should have it:
+
+```ruby
+use HeaderGuard::Middleware,
+  csp_nonce: true,
+  content_security_policy: "default-src 'self'; script-src 'self' {nonce}; object-src 'none'"
+
+```
+
+HeaderGuard generates a new nonce for each request before calling your application. Put it on your tags with `HeaderGuard.csp_nonce(env)`:
+
+```erb
+<script nonce="<%= HeaderGuard.csp_nonce(env) %>">start();</script>
+```
+
+`{nonce}` becomes the whole source, quotes included (`'nonce-R4nd0m…'`), so don't add quotes or `nonce-` yourself. It is also replaced in policies from a callable or from the env. Directives that don't mention it never get a nonce, and the default policy doesn't use one.
+
+If your application already has a nonce, pass a callable that returns it. It is called after the application has responded, and only when the policy uses `{nonce}`. Your views then keep using your own helper, not `HeaderGuard.csp_nonce`.
+
+If you use `Rack::ConditionalGet`, put HeaderGuard before it. Otherwise a `304 Not Modified` can carry a new nonce, which blocks the scripts in the page the browser has cached.
+
+##### Nonces in Rails
+
+Rails generates a nonce and puts it on the tags of `javascript_importmap_tags`, `csp_meta_tag` and `nonce: true` helpers. This setup sends that same nonce from HeaderGuard:
+
+```ruby
+# config/initializers/header_guard.rb
+Rails.application.configure do
+  config.content_security_policy_nonce_generator = ->(_request) { SecureRandom.base64(16) }
+
+  # Deliberately empty: csp_meta_tag renders nothing unless a policy is configured.
+  config.content_security_policy {}
+
+  # Takes the place of the middleware that writes Rails' own CSP header.
+  config.middleware.swap ActionDispatch::ContentSecurityPolicy::Middleware, HeaderGuard::Middleware,
+    content_security_policy: "default-src 'self'; script-src 'self' {nonce}; style-src 'self' {nonce}; object-src 'none'",
+    csp_nonce: ->(env) { ActionDispatch::Request.new(env).content_security_policy_nonce }
+end
+
+```
+
+Use `swap` rather than `use`. `use` places HeaderGuard after `Rack::ConditionalGet` (see above), and leaves Rails' middleware sending an empty CSP on non-HTML responses.
+
+Coming from the Rails DSL:
+
+| Rails setting | Now |
+| ----- | ----- |
+| `config.content_security_policy_nonce_generator` | Stays, required |
+| `config.content_security_policy_nonce_directives`, `config.content_security_policy_nonce_auto` | Stay if you use them. They decide which tags get a nonce, no longer what the header says |
+| `config.content_security_policy { ... }` | The directives move to `content_security_policy:`; the block stays, empty |
+| `config.content_security_policy_report_only` | Becomes `report_only:` |
+| `content_security_policy do ... end` in a controller | No longer has any effect; set `request.env["header_guard.content_security_policy"]` |
+
+**Turbo.** Turbo reads the nonce from `csp_meta_tag`. Give `style-src` a `{nonce}` as well, or Turbo's progress bar is blocked. After a Turbo visit the browser keeps enforcing the policy of the first page it loaded, so with a nonce per request, inline scripts in the `<body>` of later pages do not run. The importmap tags are not affected. Either move those scripts into modules, or keep one nonce per session, which is weaker because the value is reused:
+
+```ruby
+config.content_security_policy_nonce_generator = ->(request) { request.session[:csp_nonce] ||= SecureRandom.base64(16) }
+
+```
+
+#### 9\. Validation
 
 Every option is checked when the middleware is constructed, and HeaderGuard raises `ArgumentError` with a specific message rather than starting with a weakened policy:
 
@@ -237,18 +334,22 @@ Every option is checked when the middleware is constructed, and HeaderGuard rais
 - a header name that isn't a valid HTTP token, or that names the CSP (use `content_security_policy:` instead);
 - a header value or CSP that isn't a `String`, is empty, or contains a control character — a CR/LF would let a value injected from configuration split the response;
 - `report_only` / `html_only` values that aren't `true` or `false`;
+- a `csp_nonce` that isn't `true`, `false` or callable, or that is set inside a path override;
+- a policy that uses `{nonce}` without `csp_nonce`, or with quotes or a prefix around it;
 - `Strict-Transport-Security` inside a path override.
+
+What a callable returns, and what the application puts in the env, can only be checked per request: see *Per-Request Policies*.
 
 How It Works
 ------------
 
 HeaderGuard hooks into the Rack request lifecycle and, on every response passing through it:
 
-1.  **Header Merging:** At startup it validates your options, then merges any custom headers over the defaults, ensuring user configuration takes precedence. Per-path overrides are layered over that once more. On each request it picks the policy for the request path.
+1.  **Header Merging:** At startup it validates your options, then merges any custom headers over the defaults, ensuring user configuration takes precedence. Per-path overrides are layered over that once more. On each request it picks the policy for the request path. With `csp_nonce: true` it also generates the request's nonce, before calling your application.
     
 2.  **Standard Header Injection:** It injects every header in the table above (HSTS, `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, the cross-origin isolation headers and `Permissions-Policy`) on **every** response, regardless of status code or content type. HSTS matters most on the HTTP→HTTPS redirect, and `nosniff` exists precisely to protect non-HTML bodies such as JSON.
     
-3.  **CSP Injection:** It injects the configured Content Security Policy — using either the standard enforcement header or the Report-Only header — on every response whose `Content-Type` is `text/html` or `application/xhtml+xml`, **including error pages**. Error pages routinely reflect user input and are a classic XSS surface, so they need a policy at least as much as a 200 does. Non-HTML responses do not receive a CSP, as it governs documents only.
+3.  **CSP Injection:** It injects the configured Content Security Policy — using either the standard enforcement header or the Report-Only header — on every response whose `Content-Type` is `text/html` or `application/xhtml+xml`, **including error pages**. Error pages routinely reflect user input and are a classic XSS surface, so they need a policy at least as much as a 200 does. Non-HTML responses do not receive a CSP, as it governs documents only. A policy set by the application for that request comes first, then the path's, then the global one; a callable is called at this point, and `{nonce}` is filled in.
     
 Header names are handled case-insensitively and always written in lowercase, as the Rack 3 SPEC requires, so both Rack 2 and Rack 3 style applications are supported.
 
@@ -273,6 +374,13 @@ BUNDLE_GEMFILE=gemfiles/rack_2.gemfile bundle exec rspec
 
 BUNDLE_GEMFILE=gemfiles/rack_3.gemfile bundle install
 BUNDLE_GEMFILE=gemfiles/rack_3.gemfile bundle exec rspec
+```
+
+The Rails setup from *Nonces in Rails* has its own specs, which need Ruby 3.2 or later:
+
+```bash
+BUNDLE_GEMFILE=gemfiles/rails_8.gemfile bundle install
+BUNDLE_GEMFILE=gemfiles/rails_8.gemfile bundle exec rspec spec/rails/csp_nonce_spec.rb
 ```
 
 Examples run in random order; a failing seed is printed and can be replayed with

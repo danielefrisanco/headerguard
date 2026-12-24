@@ -33,11 +33,13 @@ doing anything else.
 
 ## Steps
 
-1. **Test on both Rack majors.** Stop on any failure.
+1. **Test on both Rack majors and on Rails** (the last one needs Ruby 3.2 or later). Stop
+   on any failure.
    ```bash
    bundle exec rspec
    BUNDLE_GEMFILE=gemfiles/rack_2.gemfile bundle install --quiet && BUNDLE_GEMFILE=gemfiles/rack_2.gemfile bundle exec rspec
    BUNDLE_GEMFILE=gemfiles/rack_3.gemfile bundle install --quiet && BUNDLE_GEMFILE=gemfiles/rack_3.gemfile bundle exec rspec
+   BUNDLE_GEMFILE=gemfiles/rails_8.gemfile bundle install --quiet && BUNDLE_GEMFILE=gemfiles/rails_8.gemfile bundle exec rspec spec/rails/csp_nonce_spec.rb
    ```
 2. **Date the CHANGELOG.** Replace the "Targeting X.Y.Z." line under `## [Unreleased]`
    with a pointer to remaining work, insert `## [X.Y.Z] - YYYY-MM-DD` (today's date)

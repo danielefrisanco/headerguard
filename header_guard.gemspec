@@ -31,7 +31,7 @@ Gem::Specification.new do |spec|
       f.end_with?(".gem") ||
         f == "PLAN.md" ||
         f == "Rakefile" ||
-        f.match(%r{\A(?:(?:test|spec|features|gemfiles)/|\.(?:git|claude|rspec|travis|circleci)|appveyor)})
+        f.match(%r{\A(?:(?:test|spec|features|gemfiles)/|\.(?:git|claude|rspec|rubocop|travis|circleci)|appveyor)})
     end
   end
   spec.bindir        = "exe"
@@ -46,10 +46,10 @@ Gem::Specification.new do |spec|
   # upper bound is deliberate: a new Rack major could change the response
   # contract, and this gem should fail to resolve rather than silently inject
   # nothing (which is exactly what happened on Rack 3 before 0.1.2).
-  spec.add_runtime_dependency "rack", ">= 2.0", "< 4"
+  spec.add_dependency "rack", ">= 2.0", "< 4"
 
   # Development dependencies
+  spec.add_development_dependency "rack-test", "~> 2.0"
   spec.add_development_dependency "rake", "~> 13.0"
   spec.add_development_dependency "rspec", "~> 3.12"
-  spec.add_development_dependency "rack-test", "~> 2.0"
 end
